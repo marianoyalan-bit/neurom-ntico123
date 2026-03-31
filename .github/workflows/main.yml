@@ -1,0 +1,236 @@
+name: Android CI/CD
+
+on:
+  push:
+    branches: [ "main" ]
+    tags:
+      - "v*"
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+    inputs:
+      deploy_track:
+        description: "Track de Google Play"
+        required: false
+        default: "internal"
+        type: choice
+        options:
+          - internal
+          - alpha
+          - beta
+          - production
+      skip_deploy:
+        description: "No publicar en Google Play"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  JAVA_VERSION: "17"
+
+jobs:
+  verify:
+    name: Tests + Lint + Debug Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Validate project structure
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test -f gradlew || { echo "Falta ./gradlew"; exit 1; }
+          chmod +x gradlew
+
+          if [ ! -f settings.gradle ] && [ ! -f settings.gradle.kts ]; then
+            echo "Falta settings.gradle o settings.gradle.kts"
+            exit 1
+          fi
+
+          if [ ! -f build.gradle ] && [ ! -f build.gradle.kts ]; then
+            echo "Falta build.gradle o build.gradle.kts en la raíz"
+            exit 1
+          fi
+
+          if [ ! -d app ]; then
+            echo "Falta la carpeta app/"
+            exit 1
+          fi
+
+      - name: Cache Gradle directories
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/gradle/libs.versions.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      - name: Run unit tests
+        shell: bash
+        run: ./gradlew --no-daemon testDebugUnitTest
+
+      - name: Run lint
+        shell: bash
+        run: ./gradlew --no-daemon lintDebug
+
+      - name: Build debug APK
+        shell: bash
+        run: ./gradlew --no-daemon assembleDebug
+
+      - name: Collect debug outputs and reports
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p ci-artifacts/debug-apk
+          mkdir -p ci-artifacts/reports
+
+          find . -type f -path "*/build/outputs/apk/debug/*.apk" -exec cp {} ci-artifacts/debug-apk/ \; || true
+          find . -type f \( -path "*/build/reports/tests/*" -o -path "*/build/reports/lint-results*" -o -path "*/build/reports/lint/*" \) -exec cp --parents {} ci-artifacts/reports/ \; || true
+
+      - name: Upload verify artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-verify-artifacts
+          path: ci-artifacts
+          retention-days: 14
+          if-no-files-found: warn
+
+  release:
+    name: Signed Release + AAB
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    needs: verify
+    if: github.event_name != 'pull_request'
+
+    outputs:
+      aab_path: ${{ steps.collect_release.outputs.aab_path }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Validate signing secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for var in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!var:-}" ]; then
+              echo "Falta el secret: $var"
+              exit 1
+            fi
+          done
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+
+      - name: Prepare keystore
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > $GITHUB_WORKSPACE/release-keystore.jks
+          test -f $GITHUB_WORKSPACE/release-keystore.jks
+
+      - name: Grant execute permission to Gradle
+        shell: bash
+        run: chmod +x ./gradlew
+
+      - name: Build signed release APK and AAB
+        shell: bash
+        env:
+          ORG_GRADLE_PROJECT_MYAPP_UPLOAD_STORE_FILE: ${{ github.workspace }}/release-keystore.jks
+          ORG_GRADLE_PROJECT_MYAPP_UPLOAD_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ORG_GRADLE_PROJECT_MYAPP_UPLOAD_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ORG_GRADLE_PROJECT_MYAPP_UPLOAD_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          ./gradlew --no-daemon clean assembleRelease bundleRelease
+
+      - name: Collect release outputs
+        id: collect_release
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p ci-artifacts/release
+
+          find . -type f -path "*/build/outputs/apk/release/*.apk" -exec cp {} ci-artifacts/release/ \; || true
+          find . -type f -path "*/build/outputs/bundle/release/*.aab" -exec cp {} ci-artifacts/release/ \; || true
+          find . -type f -path "*/mapping/release/*" -exec cp --parents {} ci-artifacts/release/ \; || true
+
+          AAB_PATH="$(find . -type f -path '*/build/outputs/bundle/release/*.aab' | head -n 1)"
+          if [ -z "$AAB_PATH" ]; then
+            echo "No se encontró ningún .aab release"
+            exit 1
+          fi
+
+          echo "aab_path=$AAB_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-release-artifacts
+          path: ci-artifacts/release
+          retention-days: 14
+          if-no-files-found: error
+
+  deploy_play_store:
+    name: Deploy to Google Play
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    needs: release
+    if: >
+      github.event_name != 'pull_request' &&
+      (
+        startsWith(github.ref, 'refs/tags/v') ||
+        (github.event_name == 'workflow_dispatch' && inputs.skip_deploy == false)
+      )
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Upload AAB to Google Play
+        uses: r0adkll/upload-google-play@v1
+        with:
+          serviceAccountJsonPlainText: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+          packageName: com.tu.paquete
+          releaseFiles: ${{ needs.release.outputs.aab_path }}
+          track: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy_track || 'internal' }}
+          status: completed
+          inAppUpdatePriority: 2
